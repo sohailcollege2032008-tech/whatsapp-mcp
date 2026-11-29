@@ -131,6 +131,51 @@ def _chat_name(names: "_Names", jid: str, stored: Optional[str]) -> Optional[str
     return names.label(jid)
 
 
+def _identity_jids(c, jid: Optional[str]) -> List[str]:
+    """Every stored JID that belongs to the same direct-chat identity.
+
+    After WhatsApp's LID migration a person can be stored twice: once under their phone-number JID
+    (…@s.whatsapp.net) and once under their LID (…@lid). Reading only one of them makes a live chat
+    look months old, so readers expand a DM JID to the whole identity before filtering."""
+    if not jid or jid.endswith("@g.us"):
+        return [jid] if jid else []
+    user = jid.split("@")[0].split(":")[0]
+    pn = lid = None
+    try:
+        if jid.endswith("@lid"):
+            lid = user
+            row = c.execute("SELECT pn FROM dev.whatsmeow_lid_map WHERE lid = ?", (user,)).fetchone()
+            pn = row[0] if row else None
+        elif jid.endswith("@s.whatsapp.net"):
+            pn = user
+            row = c.execute("SELECT lid FROM dev.whatsmeow_lid_map WHERE pn = ?", (user,)).fetchone()
+            lid = row[0] if row else None
+        else:
+            row = c.execute("SELECT pn, lid FROM dev.whatsmeow_lid_map WHERE lid = ? OR pn = ?", (user, user)).fetchone()
+            if row:
+                pn, lid = row[0], row[1]
+    except sqlite3.Error:  # no device DB attached / older schema: behave as before
+        return [jid]
+    jids = [jid]
+    for j in ((pn and pn + "@s.whatsapp.net"), (lid and lid + "@lid")):
+        if j and j not in jids:
+            jids.append(j)
+    return jids
+
+
+def _in_clause(column: str, values: List[str]):
+    return f"{column} IN ({','.join('?' * len(values))})", list(values)
+
+
+_AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+_AR_STRIP = dict.fromkeys(map(ord, "\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652\u0670\u0640\u200f\u200e"), None)
+
+
+def _fold(text: Optional[str]) -> str:
+    """Fold Arabic orthography and case so a name search does not miss on ى/ي or أ/ا or tashkeel."""
+    return (text or "").translate(_AR_STRIP).translate(_AR_FOLD).lower().strip()
+
+
 def _msg_dict(c, r: sqlite3.Row, names: _Names, full: bool = False) -> dict:
     if r["is_from_me"]:
         sender = "Me"
@@ -233,7 +278,7 @@ def list_messages(
     Args:
         after / before: ISO-8601 datetime bounds
         sender_phone_number: sender's phone digits (or LID)
-        chat_jid: limit to one chat (use list_chats to find it)
+        chat_jid: limit to one chat (use list_chats to find it; a person's phone JID and LID are read as one chat)
         query: text to find in message text/captions
         limit, page: pagination
         include_context: add surrounding messages for each match (default True)
@@ -252,7 +297,10 @@ def list_messages(
         where.append("(m.sender = ? OR m.sender_pn = ? OR m.sender = (SELECT lid FROM dev.whatsmeow_lid_map WHERE pn = ?))")
         params += [s, s, s]
     if chat_jid:
-        where.append("m.chat_jid = ?"); params.append(chat_jid)
+        with _db() as _c:
+            _jids = _identity_jids(_c, chat_jid)
+        clause, vals = _in_clause("m.chat_jid", _jids)
+        where.append(clause); params += vals
     if query:
         where.append("LOWER(m.content) LIKE LOWER(?)"); params.append(f"%{query}%")
     if message_type:
@@ -329,6 +377,7 @@ def list_chats(
     chat_type: str = "all",
 ) -> List[dict]:
     """List WhatsApp chats with name, type, unread count, archived/pinned/muted state and last message.
+    A direct chat stored under both a phone JID and a LID is returned once, with the most recent activity.
 
     Args:
         query: match chat name, JID or phone
@@ -338,8 +387,6 @@ def list_chats(
         chat_type: all, groups, direct, unread, archived, pinned, muted
     """
     where, params = [], []
-    if query:
-        where.append("(LOWER(c.name) LIKE LOWER(?) OR c.jid LIKE ?)"); params += [f"%{query}%", f"%{query}%"]
     filters = {
         "groups": "c.jid LIKE '%@g.us'", "direct": "(c.jid LIKE '%@s.whatsapp.net' OR c.jid LIKE '%@lid')",
         "unread": "COALESCE(c.unread_count, 0) > 0", "archived": "s.archived = 1", "pinned": "s.pinned = 1",
@@ -351,22 +398,73 @@ def list_chats(
         FROM chats c LEFT JOIN dev.whatsmeow_chat_settings s ON s.chat_jid = c.jid"""
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY " + ("c.name" if sort_by == "name" else "s.pinned DESC, c.last_message_time DESC") + " LIMIT ? OFFSET ?"
-    params += [limit, page * limit]
-    out = []
+    sql += " ORDER BY s.pinned DESC, c.last_message_time DESC"
+    needle = _fold(query)
+    digits = "".join(ch for ch in (query or "") if ch.isdigit())
     with _db() as c:
         names = _Names(c)
-        for r in c.execute(sql, params).fetchall():
+        entries: Dict[str, dict] = {}
+        for r in c.execute(sql).fetchall():
             jid = r["jid"]
-            d = {"jid": jid, "name": _chat_name(names, jid, r["name"]), "is_group": jid.endswith("@g.us"), "last_active": r["last_message_time"],
-                 "unread": r["unread_count"], "archived": bool(r["archived"]), "pinned": bool(r["pinned"])}
-            if r["muted_until"] and (r["muted_until"] < 0 or r["muted_until"] > datetime.now().timestamp()):
-                d["muted"] = "forever" if r["muted_until"] < 0 else datetime.fromtimestamp(r["muted_until"]).isoformat(" ")
-            if not d["is_group"] and jid.endswith("@lid"):
+            jids = _identity_jids(c, jid)
+            is_group = jid.endswith("@g.us")
+            # one entry per person: the phone JID and its LID are the same chat
+            if is_group:
+                key = "chat:" + jid
+            else:
+                canon = next((j for j in jids if j.endswith("@s.whatsapp.net")), None) \
+                    or next((j for j in jids if j.endswith("@lid")), jid)
+                key = "dm:" + canon
+            name = _chat_name(names, jid, r["name"])
+            e = entries.get(key)
+            if e is None:
+                e = entries[key] = {"name": name, "jids": [jid], "jid": jid, "is_group": is_group,
+                                    "last_active": r["last_message_time"], "unread": r["unread_count"] or 0,
+                                    "archived": bool(r["archived"]), "pinned": bool(r["pinned"]),
+                                    "muted_until": r["muted_until"]}
+            else:
+                if jid not in e["jids"]:
+                    e["jids"].append(jid)
+                e["unread"] += r["unread_count"] or 0
+                e["pinned"] = e["pinned"] or bool(r["pinned"])
+                e["archived"] = e["archived"] or bool(r["archived"])
+                if r["muted_until"] and (e["muted_until"] or 0) < r["muted_until"]:
+                    e["muted_until"] = r["muted_until"]
+                if (r["last_message_time"] or "") > (e["last_active"] or ""):
+                    e["last_active"] = r["last_message_time"]
+                    e["jid"] = jid
+                if name and not name.isdigit() and (not e["name"] or e["name"].isdigit() or len(name) > len(e["name"])):
+                    e["name"] = name
+        rows_out = []
+        for e in entries.values():
+            if needle:
+                hay = [e["name"] or "", e["jid"], *e["jids"]]
+                phones = [names.who(j).get("phone") or "" for j in e["jids"]]
+                hay += phones
+                if not any(needle in _fold(str(x)) for x in hay) and (not digits or not any(digits in p for p in phones)):
+                    continue
+            rows_out.append(e)
+        if sort_by == "name":
+            rows_out.sort(key=lambda e: (e["name"] or "").lower())
+        else:
+            rows_out.sort(key=lambda e: str(e["last_active"] or ""), reverse=True)
+            rows_out.sort(key=lambda e: 0 if e["pinned"] else 1)
+        rows_out = rows_out[page * limit: page * limit + limit]
+        out = []
+        for e in rows_out:
+            jid = e["jid"]
+            d = {"jid": jid, "name": e["name"], "is_group": e["is_group"], "last_active": e["last_active"],
+                 "unread": e["unread"], "archived": e["archived"], "pinned": e["pinned"]}
+            if len(e["jids"]) > 1:
+                d["also_stored_as"] = [j for j in e["jids"] if j != jid]
+            if e["muted_until"] and (e["muted_until"] < 0 or e["muted_until"] > datetime.now().timestamp()):
+                d["muted"] = "forever" if e["muted_until"] < 0 else datetime.fromtimestamp(e["muted_until"]).isoformat(" ")
+            if not d["is_group"]:
                 d.update({k: v for k, v in names.who(jid).items() if k in ("phone",) and v})
             if include_last_message:
-                m = c.execute(f"SELECT {MSG_COLS} FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid WHERE m.chat_jid = ? ORDER BY m.timestamp DESC LIMIT 1",
-                              (jid,)).fetchone()
+                clause, vals = _in_clause("m.chat_jid", e["jids"])
+                m = c.execute(f"SELECT {MSG_COLS} FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid WHERE {clause} ORDER BY m.timestamp DESC LIMIT 1",
+                              vals).fetchone()
                 if m:
                     md = _msg_dict(c, m, names)
                     d["last_message"] = f"{md['from']}: " + (f"[{md['type']}] " if md["type"] != "text" else "") + (md["content"] or "")[:120]
@@ -376,32 +474,66 @@ def list_chats(
 
 def search_contacts(query: str, limit: int = 30) -> List[dict]:
     """Find people by name (saved contact name, their WhatsApp profile name, business name) or phone digits.
-    Returns phone, JID, LID and whether you have a chat with them."""
+    Returns phone, JID, LID, whether you have a chat, and which stored chat is the most recently active
+    (a person can be stored under both a phone JID and a LID)."""
     q = f"%{query}%"
     digits = "".join(ch for ch in query if ch.isdigit())
+    folded = _fold(query)
     with _db() as c:
-        rows = c.execute(
+        names, out, seen = _Names(c), [], set()
+
+        def active_chat(jids: List[str]) -> dict:
+            clause, vals = _in_clause("jid", jids)
+            row = c.execute(f"SELECT jid, last_message_time FROM chats WHERE {clause} ORDER BY last_message_time DESC LIMIT 1", vals).fetchone()
+            return {"chat_jid": row[0], "last_active": row[1]} if row else {}
+
+        def add(row, jid_hint=None) -> bool:
+            w = names.who(jid_hint or row[0])
+            key = w["phone"] or w["lid"]
+            if key in seen:
+                return False
+            seen.add(key)
+            jid = f"{w['phone']}@s.whatsapp.net" if w["phone"] else row[0]
+            jids = _identity_jids(c, jid)
+            has_chat = c.execute("SELECT 1 FROM chats WHERE jid IN (%s)" % ",".join("?" * len(jids)), jids).fetchone() is not None
+            out.append(_clean({"name": w["name"], "saved_name": row[1] if len(row) > 1 else None,
+                               "push_name": row[2] if len(row) > 2 else None,
+                               "business_name": row[3] if len(row) > 3 else None,
+                               "phone": w["phone"], "jid": jid, "lid": w["lid"], "has_chat": has_chat,
+                               **active_chat(jids)}))
+            return True
+
+        for r in c.execute(
             """SELECT their_jid, full_name, push_name, business_name FROM dev.whatsmeow_contacts
                WHERE LOWER(full_name) LIKE LOWER(?) OR LOWER(push_name) LIKE LOWER(?) OR LOWER(business_name) LIKE LOWER(?)
                   OR (? != '' AND their_jid LIKE ?)
                ORDER BY full_name = '', full_name, push_name LIMIT ?""",
-            (q, q, q, digits, f"%{digits}%", limit * 2)).fetchall()
-        names, out, seen = _Names(c), [], set()
-        for r in rows:
-            w = names.who(r[0])
-            key = w["phone"] or w["lid"]
-            if key in seen:
-                continue
-            seen.add(key)
-            jid = f"{w['phone']}@s.whatsapp.net" if w["phone"] else r[0]
-            has_chat = c.execute("SELECT 1 FROM chats WHERE jid IN (?, ?)", (jid, f"{w['lid']}@lid")).fetchone() is not None
-            out.append(_clean({"name": w["name"], "saved_name": r[1], "push_name": r[2], "business_name": r[3],
-                               "phone": w["phone"], "jid": jid, "lid": w["lid"], "has_chat": has_chat}))
-        if len(out) < limit:  # chats whose names never reached the contact store
-            for r in c.execute("SELECT jid, name FROM chats WHERE (LOWER(name) LIKE LOWER(?) OR jid LIKE ?) AND jid NOT LIKE '%@g.us' LIMIT ?",
-                               (q, q, limit)).fetchall():
-                if r[0].split("@")[0] not in seen:
-                    out.append({"name": r[1], "jid": r[0], "phone": r[0].split("@")[0], "has_chat": True})
+            (q, q, q, digits, f"%{digits}%", limit * 2)).fetchall():
+            add(r)
+            if len(out) >= limit:
+                return out[:limit]
+        if folded:  # spelling variants the SQL LIKE misses (ى/ي, أ/ا, tashkeel)
+            for r in c.execute("SELECT their_jid, full_name, push_name, business_name FROM dev.whatsmeow_contacts").fetchall():
+                if any(folded in _fold(x) for x in (r[1], r[2], r[3])):
+                    add(r)
+                    if len(out) >= limit:
+                        return out[:limit]
+        if folded:  # chats whose names never reached the contact store
+            for r in c.execute("SELECT jid, name FROM chats WHERE jid NOT LIKE '%@g.us'").fetchall():
+                if not r["name"] or folded not in _fold(r["name"]):
+                    continue
+                jids = _identity_jids(c, r["jid"])
+                if {j.split("@")[0] for j in jids} & seen:
+                    continue
+                w = names.who(r["jid"])
+                key = w["phone"] or w["lid"]
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(_clean({"name": r["name"] or w["name"], "phone": w["phone"], "jid": r["jid"],
+                                   "lid": w["lid"], "has_chat": True, **active_chat(jids)}))
+                if len(out) >= limit:
+                    break
         return out[:limit]
 
 
@@ -432,10 +564,11 @@ def get_group_activity(group_jid: str, limit: int = 50) -> List[dict]:
 def get_chat_stats(chat_jid: str, after: Optional[str] = None, top: int = 15) -> dict:
     """Statistics for one chat from stored messages: totals, messages per type, most active senders,
     first/last stored message, busiest days."""
-    cond, params = "chat_jid = ?", [chat_jid]
-    if after:
-        cond += " AND timestamp > ?"; params.append(datetime.fromisoformat(after).isoformat(" "))
     with _db() as c:
+        clause, vals = _in_clause("chat_jid", _identity_jids(c, chat_jid))
+        cond, params = clause, vals
+        if after:
+            cond += " AND timestamp > ?"; params.append(datetime.fromisoformat(after).isoformat(" "))
         names = _Names(c)
         total, first, last = c.execute(f"SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM messages WHERE {cond}", params).fetchone()
         types = dict(c.execute(f"SELECT COALESCE(msg_type, NULLIF(media_type, ''), 'text'), COUNT(*) FROM messages WHERE {cond} GROUP BY 1 ORDER BY 2 DESC", params).fetchall())
